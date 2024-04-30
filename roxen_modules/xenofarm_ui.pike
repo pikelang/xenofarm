@@ -531,10 +531,38 @@ static class Project(string db, string project, string remote, string branch)
     return latency; // [until] next time, gadget...
   }
 
+  //! Fetch an uncached build.
+  Build get_build_fallback(int id)
+  {
+    Sql.Sql xfdb;
+    array error = catch(xfdb = DBManager.get(db, my_configuration(), 1));
+    if (error || !xfdb) return 0;
+
+    array data = xfdb->query("SELECT id,time,export"
+			     " FROM build WHERE id = %d"
+			     " AND project = %s"
+			     " AND branch = %s"
+			     " AND remote = %s"
+			     " ORDER BY time DESC",
+			     id,
+			     project,
+			     branch,
+			     remote);
+    if(!sizeof(data)) return 0;
+
+    mapping in = data[0];
+    Build build =
+      Build( (int)in->id, (int)in->time,
+	     in->export, this_object() );
+    build->update_results(xfdb);
+    return build;
+  }
+
   Build get_build(int id) {
-    id = search(build_indices, id);
-    if(id == -1) return 0;
-    return builds[id];
+    int i = search(build_indices, id);
+    if(i != -1) return builds[i];
+
+    return get_build_fallback(id);
   }
 }
 
