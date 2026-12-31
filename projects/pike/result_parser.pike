@@ -90,6 +90,49 @@ void parse_build_id(string fn, mapping res) {
   }
 }
 
+// Check in fixed-size chunks. Some diagnostics occupy a single large line.
+protected int verify_log_has_leak(Stdio.File f)
+{
+  string tail = "";
+  while (string data = f->read(65536)) {
+    if (!sizeof(data)) break;
+    data = tail + data;
+    if (has_value(data, "==LEAK==")) return 1;
+    tail = data[max(0, sizeof(data) - 7)..];
+  }
+  return 0;
+}
+
+protected int verify_log_failures(Stdio.File f)
+{
+  int failures = -1;
+  string prefix = "";
+  while (1) {
+    string data = f->read(65536);
+    int eof = !sizeof(data || "");
+    array(string) lines = (eof ? "\n" : data) / "\n";
+
+    foreach (lines[..<1], string line) {
+      // Only the start of each line can contain a test summary.
+      line = prefix + line[..1023-sizeof(prefix)];
+      prefix = "";
+      // The runner can prefix its summaries with a timestamp.
+      if (sscanf(line, "%2d:%2d:%2d: %s", int h, int m, int s,
+                 string msg) == 4)
+        line = msg;
+      if (sscanf(line, "Failed tests: %d", int total) == 1)
+        return total;
+      if (sscanf(line, "Subresult: %d tests, %d failed", int tests,
+                 int failed) == 2)
+        failures = max(0, failures) + failed;
+    }
+
+    if (eof) return failures;
+    if (sizeof(prefix) < 1024)
+      prefix += lines[-1][..1023-sizeof(prefix)];
+  }
+}
+
 void parse_log(string fn, mapping res)
 {
   ::parse_log(fn, res);
@@ -108,14 +151,13 @@ void parse_log(string fn, mapping res)
       // We don't consider verify passed if there was a leak.
       Stdio.File f = Stdio.File();
       if (f->open("verifylog.txt", "r")) {
-	foreach(f->line_iterator();; string line) {
-          if(has_value(line, "==LEAK==")) {
-	    task[1] = "FAIL";
-	    return;
-	  }
-	}
+        int leaked = verify_log_has_leak(f);
+        f->close();
+        if (leaked) {
+          task[1] = "FAIL";
+          return;
+        }
       }
-      f->close();
     }
 
   }
@@ -126,30 +168,10 @@ void low_count_compilation_warnings(array x)
   ::low_count_compilation_warnings(x);
 
   if ((x[0] == "post_build/verify") && (x[1] == "FAIL")) {
-    string verify_log = Stdio.read_bytes("verifylog.txt");
-    if (verify_log) {
-      array(string) a = verify_log/"\nFailed tests: ";
-      if (sizeof(a) > 1) {
-	// Verify completed and reported a total.
-	x[3] = (int)a[1];
-      } else {
-	// Verify did not complete. Accumulate the subresults
-	// (if any) to make an approximate result.
-	a = verify_log/"\nSubresult: ";
-	if (sizeof(a) > 1) {
-	  foreach(a[1..], string r) {
-	    r = (r/"\n")[0];
-	    foreach(r/",", string f) {
-	      if (has_suffix(f, " failed")) {
-		x[3] += (int)f;
-	      }
-	    }
-	  }
-	} else {
-	  // Total failure.
-	  x[3] = -1;
-	}
-      }
+    Stdio.File f = Stdio.File();
+    if (f->open("verifylog.txt", "r")) {
+      x[3] = verify_log_failures(f);
+      f->close();
     }
   }
 
