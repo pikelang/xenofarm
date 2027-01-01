@@ -12,6 +12,10 @@
 inherit "module";
 #include <module.h>
 
+#if !constant(zero)
+typedef int(0..0) zero;
+#endif
+
 constant thread_safe = 1;
 constant module_type = MODULE_LOCATION;
 constant module_name = "Xenofarm: Results";
