@@ -900,15 +900,22 @@ class TagXF_Files {
       if(!a) return ({});
       array res = ({});
       foreach(sort(indices(a)), string fn) {
+	// Dot files are the result parser's own, not the client's.
+	if(has_prefix(fn, "."))
+	  continue;
+	// The names come from the uploaded result: encoded, in the link
+	// and in its text.
+	string text = Roxen.html_encode_string(fn);
 	if(a[fn]->isreg) {
-	  fn = sprintf("<a href='%s%s'>%s</a>", path, fn, fn);
-	  res += ({ fn });
+	  string href = path + Roxen.http_encode_url(fn);
+	  res += ({ sprintf("<a href='%s'>%s</a>",
+			    Roxen.html_encode_string(href), text) });
 	  continue;
 	}
 	if(a[fn]->isdir) {
 	  res += map(make_result(path+fn+"/", id),
 		     lambda(string in) {
-		       return fn+"/" + in;
+		       return text + "/" + in;
 		     });
 	}
       }
