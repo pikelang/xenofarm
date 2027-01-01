@@ -536,6 +536,36 @@ class GitClient {
 	    project, combine_path(work_dir, module()));
       exit(1);
     }
+    if(!locks_checked[module()]) {
+      remove_stale_locks(combine_path(module(), ".git"));
+      locks_checked[module()] = 1;
+    }
+  }
+
+  // The work trees whose stale locks have been removed in this run.
+  multiset(string) locks_checked = (<>);
+
+  // Git makes a lock file (index.lock, refs/heads/<branch>.lock and
+  // the like) while it changes a file, and removes it when it's done,
+  // also when it's stopped by a signal it can catch. A git killed
+  // otherwise (kill -9, out of memory, the machine stopping) leaves it,
+  // and every later git command in the tree fails. The server is the
+  // only user of its work trees, so at its start, a lock file in one is
+  // stale.
+  void remove_stale_locks(string dir)
+  {
+    foreach(get_dir(dir) || ({}), string f) {
+      string path = combine_path(dir, f);
+      Stdio.Stat st = file_stat(path, 1);
+      if(!st)
+	continue;
+      if(st->isdir && f != "objects")
+	remove_stale_locks(path);
+      else if(st->isreg && has_suffix(f, ".lock")) {
+	write("Removing %O, left by a git that was stopped.\n", path);
+	rm(path);
+      }
+    }
   }
 
   int working_on_a_branch()
