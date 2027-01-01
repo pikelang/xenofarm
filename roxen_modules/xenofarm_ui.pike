@@ -10,7 +10,7 @@ constant module_name = "Xenofarm: UI module";
 constant module_doc  = "Module for visualization of Xenofarm build results.";
 constant module_unique = 1;
 
-static class DatabaseVar
+protected class DatabaseVar
 {
   inherit Variable.StringChoice;
   array get_choice_list( )
@@ -20,7 +20,7 @@ static class DatabaseVar
   }
 }
 
-void create()
+protected void create()
 {
   defvar("db", DatabaseVar(" none", ({}), 0, "Default project database",
 			   "If this is defined, it's the database "
@@ -40,7 +40,7 @@ void create()
 	 "lower the value, the higher the load on your poor dbm.");
 }
 
-static string default_db;
+protected string default_db;
 int latency;
 
 void start()
@@ -48,7 +48,7 @@ void start()
   default_db = query("db");
 }
 
-static string in_red(string msg)
+protected string in_red(string msg)
 {
   return sprintf("<font color=\"red\">%s</font>", msg);
 }
@@ -105,12 +105,12 @@ string status()
   return ret;
 }
 
-static string fmt_time(int t)
+protected string fmt_time(int t)
 {
   return Calendar.ISO_UTC.Second(t)->format_time();
 }
 
-static string fmt_timespan(int t) {
+protected string fmt_timespan(int t) {
   string res = "";
   if(t>3600) {
     res += (t/3600)+" h, ";
@@ -124,7 +124,7 @@ static string fmt_timespan(int t) {
   return res;
 }
 
-static string my_min(array in, string ... more) {
+protected string my_min(array in, string ... more) {
   if(more) in = in + more;
   if(!sizeof(in)) return "NONE";
   if(has_value(in, "FAIL")) return "FAIL";
@@ -132,7 +132,7 @@ static string my_min(array in, string ... more) {
   return "PASS";
 }
 
-static class Build
+protected class Build
 {
   Project project;
   int(0..) id;
@@ -145,7 +145,7 @@ static class Build
   // Textual representation of build_datetime.
   string str_build_datetime;
 
-  void create(int(0..) _id, int(0..) _build_datetime,
+  protected void create(int(0..) _id, int(0..) _build_datetime,
 	      string _export, Project _project) {
 
     id = _id;
@@ -158,7 +158,7 @@ static class Build
     str_build_datetime = fmt_time(build_datetime);
   }
 
-  static string _sprintf(int t) {
+  protected string _sprintf(int t) {
     switch(t) {
     case 'O': return sprintf("Build(%d, %d /* %s */,\n%s      %s, %O)",
 		      id, build_datetime, str_build_datetime,
@@ -325,13 +325,13 @@ static class Build
 }
 
 //!
-static class ClientConfig
+protected class ClientConfig
 {
   //! the various info related to a particular client configuration
   string name, sysname, release, version, machine, test;
   int id;
 
-  void create(mapping info)
+  protected void create(mapping info)
   {
     id = (int)info->id;
     name = info->name;
@@ -357,7 +357,7 @@ static class ClientConfig
     ]);
   }
 
-  string _sprintf(int type)
+  protected string _sprintf(int type)
   {
     switch(type) {
     case 't': return "ClientConfig";
@@ -395,7 +395,7 @@ class Task (string name, int id, int sort_order) {
   }
 }
 
-static class Project(string db, string project, string remote, string branch)
+protected class Project(string db, string project, string remote, string branch)
 {
   //! latest build first, length limited by module variable "results"
   array(Build) builds = ({});
@@ -420,7 +420,7 @@ static class Project(string db, string project, string remote, string branch)
   Thread.Mutex update_mux = Thread.Mutex();
 #endif
 
-  string _sprintf(int t) {
+  protected string _sprintf(int t) {
     switch(t) {
       case 'O': return sprintf("Project(/* %d builds */)", sizeof(builds));
       case 't': return "Project";
@@ -566,11 +566,11 @@ static class Project(string db, string project, string remote, string branch)
   }
 }
 
-// Really static, but we might want to access this variable
+// Really protected, but we might want to access this variable
 // from the Hilfe protocol.
 mapping(string:array(Project)) projects = ([]);
 
-static Project low_get_project(string db,
+protected Project low_get_project(string db,
 			       string project, string remote, string branch)
 {
   array(Project) projs = projects[db];
@@ -590,7 +590,7 @@ static Project low_get_project(string db,
   return projs[-1];
 }
 
-static Project get_project(RequestID id, mapping(string:string)|void args)
+protected Project get_project(RequestID id, mapping(string:string)|void args)
 {
   Project p = id->misc->xenofarm_project;
   if (p) {
@@ -786,7 +786,7 @@ class TagEmitXF_Result {
 
 // A build the page asks for but the project doesn't have (of another
 // branch, or asked for without one) is not found.
-static void build_not_available()
+protected void build_not_available()
 {
   RXML_CONTEXT->set_misc(" _error", 404);
 }

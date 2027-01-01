@@ -18,7 +18,7 @@ res<i>&lt;timestamp&gt;</i>-<i>&lt;counter&gt;</i>.tar.gz, e g
 res1028172584_4.tar.gz. The counter wraps at 10.";
 constant module_unique = 0;
 
-void create() {
+protected void create() {
   defvar( "mountpoint", "/xenofarm/",
           "Mount point", TYPE_LOCATION|VAR_INITIAL,
           "Where the module will be mounted in the site's virtual file "
@@ -72,20 +72,20 @@ string info()
 }
 
 // User variables
-static string mountpoint;
-static string distpath;
-static string resultpath;
+protected string mountpoint;
+protected string distpath;
+protected string resultpath;
 
 // Counter to prevent upload name clashes
-static int file_counter;
+protected int file_counter;
 
 // Info about the latest source distribution
-static string latest;
-static int latest_timestamp;
+protected string latest;
+protected int latest_timestamp;
 
 // Statistics
-static mapping(string:int) downloaded = ([]);
-static mapping(string:int) uploaded = ([]);
+protected mapping(string:int) downloaded = ([]);
+protected mapping(string:int) uploaded = ([]);
 
 void start() {
   mountpoint = query("mountpoint");
@@ -98,20 +98,20 @@ string query_location() {
 }
 
 // XXXXXXX/snapshot.tar.gz -> XXXXXXX.tar.gz
-static string in_converter(string f) {
+protected string in_converter(string f) {
   array tmp = f/"/";
   if(tmp[-1]!="snapshot.tar.gz") return f;
   return tmp[..sizeof(tmp)-2]*"/" + ".tar.gz";
 }
 
 // XXXXXXX.tar.gz -> XXXXXXX/snapshot.tar.gz
-static string out_converter(string f) {
+protected string out_converter(string f) {
   if(!sscanf(f, "%s.tar.gz", f)) return f;
   return f + "/snapshot.tar.gz";
 }
 
 // XXXX-YYYYMMDD-hhmmss.suffix -> posix time
-static int dist_mtime(string f) {
+protected int dist_mtime(string f) {
 #if constant(Calendar_I)
   string ymd, hms;
   catch {
@@ -131,9 +131,9 @@ static int dist_mtime(string f) {
 
 // PUT stuff
 
-static mapping(object:int) putting = ([]);
+protected mapping(object:int) putting = ([]);
 
-static void got_put_data( array(object) id_arr, string data ) {
+protected void got_put_data( array(object) id_arr, string data ) {
   object to;
   object from;
   object id;
@@ -163,7 +163,7 @@ static void got_put_data( array(object) id_arr, string data ) {
   }
 }
 
-static void done_with_put( array(object) id_arr ) {
+protected void done_with_put( array(object) id_arr ) {
   object to;
   object from;
   object id;
