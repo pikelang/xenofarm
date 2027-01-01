@@ -37,7 +37,7 @@ int(0..1) dry_run;
 int keep_failed = 32;
 
 // The prefixes recover() sets packages aside with.
-constant failed_prefixes = ({ "nobuild", "nosys", "dup", "unpack" });
+constant failed_prefixes = ({ "nobuild", "nosys", "dup", "unpack", "bad" });
 int(0..1) keep_going = 1;
 
 // Result packages that we have already tried to process, but could
@@ -562,71 +562,245 @@ string compute_dest_dir(mapping result)
   return web_dir + result->build+"_"+result->system;
 }
 
+// Empty the work dir (the current directory) in Pike, whatever the
+// names in it are (dot files, names that start with "-", directories).
+// Returns false if something stays.
+bool empty_working_dir()
+{
+  foreach(get_dir(".") || ({}), string f)
+    Stdio.recursive_rm(f);
+  return !sizeof(get_dir(".") || ({}));
+}
+
 void clean_working_dir()
 {
-  if(sizeof(get_dir("."))) {
-    Process.system("rm *");
-    if(sizeof(get_dir("."))) {
-      write("Working dir not empty\n");
-      exit(1);
-    }
+  if(!empty_working_dir()) {
+    write("Unable to empty the working dir %O; left: %O\n",
+          getcwd(), get_dir("."));
+    exit(1);
   }
+}
+
+// Something outside the package failed (a disk, the database): the
+// package isn't to blame, so stop, and let whatever restarts the
+// parser try again.
+void environment_failed(string msg, mixed ... args)
+{
+  write(msg, @args);
+  exit(1);
 }
 
 // A package that can't be unpacked won't unpack the next time either:
 // set it aside like the packages recover() keeps, not to be tried again.
-void unpack_failed(string fn)
+// prefix is "unpack" for one that can't be read, "bad" for one with
+// content we refuse.
+void unpack_failed(string fn, string prefix, string why)
 {
   processed_results[fn]=1;
+  write("%s: %s\n", fn, why);
   if(!dry_run)
-    recover(fn, "unpack", "Unable to unpack.");
+    recover(fn, prefix, why);
+}
+
+// The limits on a result package: how much its files may take together
+// (--max-unpacked, in MiB), and how many there may be. A package over
+// them is set aside as bad*.
+int max_unpacked = 8192 * 1024 * 1024;
+int max_files = 1000;
+
+// The name a file from a package is stored under, or 0 to leave it out:
+// dot files (such as macOS's ._* files) and names with characters other
+// than these, which no client makes.
+string|zero stored_name(string name)
+{
+  if(has_prefix(name, ".") || sizeof(name) > 200)
+    return 0;
+  string ok;
+  sscanf(name, "%[-A-Za-z0-9_.+,=@~]", ok);
+  if(ok != name)
+    return 0;
+  return name;
+}
+
+protected string read_exactly(Gz.File gz, int n)
+{
+  string res = "";
+  while(sizeof(res) < n) {
+    string data = gz->read(n - sizeof(res));
+    if(!data || !sizeof(data))
+      break;
+    res += data;
+  }
+  return res;
+}
+
+// A number field of a tar header: octal, or base-256 (GNU) if its first
+// byte has the high bit set.
+protected int tar_number(string field)
+{
+  if(sizeof(field) && (field[0] & 0x80)) {
+    int v = field[0] & 0x7f;
+    foreach(field[1..];; int c)
+      v = (v << 8) | c;
+    return v;
+  }
+  int v;
+  if(sscanf(field, "%*[ ]%o", v) != 2)
+    error("Bad number %O in a tar header.\n", field);
+  return v;
+}
+
+protected int(0..1) tar_checksum_ok(string header)
+{
+  int stored = tar_number(header[148..155]);
+  int unsigned_sum, signed_sum;
+  foreach(header; int i; int c) {
+    if(i >= 148 && i < 156)
+      c = ' ';
+    unsigned_sum += c;
+    signed_sum += c < 128 ? c : c - 256;
+  }
+  return stored == unsigned_sum || stored == signed_sum;
+}
+
+// Unpacks the gzipped tar archive fn into the working dir, reading it
+// in Pike, so that only regular files at the top level are taken, and
+// the limits above apply while it's read. Returns a reason to refuse
+// the package, or 0. Throws if the archive can't be read.
+protected string|zero low_unpack(string fn)
+{
+  Gz.File gz = Gz.File(fn, "rb");
+  multiset(string) seen = (<>);
+  int total, files;
+  string|zero next_name;
+
+  while(1) {
+    string header = read_exactly(gz, 512);
+    // Some tars leave out the end blocks.
+    if(!sizeof(header))
+      break;
+    if(sizeof(header) < 512)
+      error("Ends in the middle of a tar header.\n");
+    if(header == "\0"*512)
+      break;
+    if(!tar_checksum_ok(header))
+      error("Not a tar archive, or a damaged one (header checksum).\n");
+
+    int size = tar_number(header[124..135]);
+    int padded = (size + 511) & ~511;
+    int type = header[156];
+    string name = (header[..99] / "\0")[0];
+    if(header[257..261] == "ustar") {
+      string prefix = (header[345..499] / "\0")[0];
+      if(sizeof(prefix))
+	name = prefix + "/" + name;
+    }
+    if(next_name) {
+      name = next_name;
+      next_name = 0;
+    }
+
+    switch(type) {
+    case 'L':	// GNU tar: the long name of the next entry.
+    case 'x':	// POSIX: extended attributes of the next entry.
+      if(size > 65536)
+	return sprintf("a tar extension header of %d bytes", size);
+      string ext = read_exactly(gz, padded);
+      if(sizeof(ext) < padded)
+	error("Ends in the middle of a tar extension header.\n");
+      ext = ext[..size-1];
+      if(type == 'L')
+	next_name = (ext / "\0")[0];
+      else
+	foreach(ext / "\n", string rec)
+	  if(sscanf(rec, "%*d path=%s", string path) == 2)
+	    next_name = path;
+      continue;
+    case 'g':	// POSIX: global extended attributes.
+    case 'K':	// GNU tar: the long link target of the next entry.
+      if(sizeof(read_exactly(gz, padded)) < padded)
+	error("Ends in the middle of a tar extension header.\n");
+      continue;
+    case '0':
+    case 0:
+    case '7':
+      break;
+    case '5':
+      if(name == "./" || name == ".")
+	continue;
+      return sprintf("the directory %O", name);
+    default:
+      return sprintf("%O, which is not a regular file (tar type %O)",
+		     name, sprintf("%c", type));
+    }
+
+    if(has_prefix(name, "./"))
+      name = name[2..];
+    if(has_value(name, "/"))
+      return sprintf("%O, whose name contains a slash", name);
+    if(name == "" || name == "." || name == "..")
+      return sprintf("a file named %O", name);
+    if(seen[name])
+      return sprintf("%O twice", name);
+    seen[name] = 1;
+    if(++files > max_files)
+      return sprintf("more than %d files", max_files);
+    if((total += size) > max_unpacked)
+      return sprintf("files of more than %d MiB together",
+		     max_unpacked / (1024 * 1024));
+
+    string|zero stored = stored_name(name);
+    Stdio.File out;	// 0 for a file left out
+    if(stored) {
+      out = Stdio.File();
+      if(!out->open(stored, "wcx", 0644)) {
+	if(errno() == System.EEXIST)
+	  return sprintf("%O twice (as %O)", name, stored);
+	environment_failed("Unable to create %O in %O: %s\n",
+			   stored, getcwd(), strerror(errno()));
+      }
+    } else
+      debug("Leaving out %O.\n", name);
+
+    int left = padded;
+    while(left) {
+      string data = gz->read(min(left, 65536));
+      if(!data || !sizeof(data))
+	error("Ends in the middle of %O.\n", name);
+      left -= sizeof(data);
+      if(out) {
+	// The padding after the file's contents isn't written.
+	int keep = sizeof(data) - max(0, (padded - size) - left);
+	if(keep > 0 && out->write(data[..keep-1]) != keep)
+	  environment_failed("Unable to write %O in %O: %s\n",
+			     stored, getcwd(), strerror(errno()));
+      }
+    }
+    if(out && !out->close())
+      environment_failed("Unable to write %O in %O: %s\n",
+			 stored, getcwd(), strerror(errno()));
+  }
+  gz->close();
+  return 0;
 }
 
 bool unpack_package(string fn)
 {
-  Stdio.File f=Stdio.File("tmp", "wtc");
-  if(Process.create_process( ({ "gunzip", "-c", fn }),
-			     ([ "stdout" : f ]) )->wait()) {
-    write("Unable to decompress %O to %O.\n", fn, getcwd());
-    unpack_failed(fn);
+  string|zero why;
+  mixed err = catch { why = low_unpack(fn); };
+  if(err) {
+    unpack_failed(fn, "unpack", "Unable to unpack: " +
+		  String.trim_all_whites(describe_error(err)));
     return false;
   }
-  f->close();
-
-  Stdio.File fo = Stdio.File();
-  object pipe = fo->pipe(Stdio.PROP_IPC);
-  if(!pipe) return false;
-  Process.create_process( ({ "tar", "tf", "tmp" }), ([ "stdout":pipe ]) );
-  pipe->close();
-  string content = fo->read();
-  fo->close();
-  if(!content) return false;
-
-  if(has_value(content, "/")) {
-    int bad;
-    foreach(content/"\n", string line) {
-      if (has_prefix(line, "./")) line = line[2..];
-      if (bad = has_value(line, "/")) break;
-    }
-    if (bad) {
-      write("Refusing to process %O since %s contains a slash.\n", fn,
-            String.implode_nicely(filter(content/"\n", has_value, "/")) );
-      unpack_failed(fn);
-      return false;
-    }
+  if(why) {
+    unpack_failed(fn, "bad", "Refused, since it has " + why + ".");
+    return false;
   }
-
-  Process.create_process( ({ "tar", "xf", "tmp" }), ([]) )->wait();
   if(!sizeof(get_dir("."))) {
-    write("Unable to unpack %O to %O\n", fn, getcwd());
-    unpack_failed(fn);
+    unpack_failed(fn, "unpack", "No files in it.");
     return false;
   }
-
-  foreach(get_dir("."), string pkgfile) {
-    chmod(pkgfile, file_stat(pkgfile)[0] | 0444);
-  }
-
   return true;
 }
 
@@ -653,8 +827,6 @@ bool process_package(string fn) {
     werror("%O\n", result);
     return false;
   }
-
-  rm("tmp");
 
   store_result(result);
 
@@ -763,9 +935,10 @@ void check_settings(void|int(0..1) no_result_dir) {
   cd(work_dir);
   // FIXME: Check write privileges.
   if(sizeof(get_dir("."))) {
-    // FIXME: Empty dir ourselves?
-    write("Working dir %O is not empty.\n", work_dir);
-    exit(1);
+    // Left by a parser that stopped in the middle of a package. The
+    // package is still in the result dir, so it will be tried again.
+    write("Emptying the working dir %O: %O\n", work_dir, get_dir("."));
+    clean_working_dir();
   }
 
   if(!dry_run && !multi_project) {
@@ -823,6 +996,7 @@ int main(int num, array(string) args) {
     ({ "dry",       Getopt.NO_ARG,  "--dry-run"      }),
     ({ "help",      Getopt.NO_ARG,  "--help"         }),
     ({ "keepfailed", Getopt.HAS_ARG, "--keep-failed" }),
+    ({ "maxunpacked", Getopt.HAS_ARG, "--max-unpacked" }),
     ({ "once",      Getopt.NO_ARG,  "--once"         }),
     ({ "poll",      Getopt.HAS_ARG, "--poll"         }),
     ({ "resultdir", Getopt.HAS_ARG, "--result-dir"   }),
@@ -848,6 +1022,10 @@ int main(int num, array(string) args) {
 
       case "keepfailed":
 	keep_failed = (int)opt[1];
+	break;
+
+      case "maxunpacked":
+	max_unpacked = (int)opt[1] * 1024 * 1024;
 	break;
 
       case "once":
@@ -929,8 +1107,13 @@ result_parser.pike <arguments> [<result files>]
 --help       Displays this text.
 --keep-failed
              How many hours to keep a result file that could not be
-             processed (renamed from res* to nobuild*, nosys*, dup* or
-             unpack*) before removing it. Default 32; 0 keeps them.
+             processed (renamed from res* to nobuild*, nosys*, dup*,
+             unpack* or bad*) before removing it. Default 32; 0 keeps
+             them.
+--max-unpacked
+             How many MiB the files of a result package may take
+             together. A larger package is set aside as bad*. Default
+             8192.
 --once       Run just once.
 --poll       How often the result directory is checked for new
              result files.
