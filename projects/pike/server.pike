@@ -86,6 +86,15 @@ class PikeRepositoryClient
   int(0..1) transform_source(string module, string name, string buildid,
 			     CommitId latest_checkin)
   {
+    // What an earlier export that failed or was stopped left: its
+    // snapshot, and its export_result.txt, which make_build_low() would
+    // file as this export's if this one didn't write its own.
+    string dir = work_dir + "/" + branch + "/";
+    foreach(get_dir(dir) || ({}), string f)
+      if(f == "export_result.txt" ||
+	 glob(project + branch + "-*.tar.gz", f))
+	rm(dir + f);
+
     mapping res = Process.run(({ "make", "xenofarm_export",
 #if 0
 #ifndef NILSSON
