@@ -144,12 +144,15 @@ void parse_machine_id(string fn, mapping res)
   Stdio.File f = Stdio.File();
   if (!f->open(fn, "r")) return;
 
+  // Only these keys, which describe the client: the file comes from the
+  // client, and res also holds what the parser found (build, status,
+  // tasks), which the file mustn't set.
   foreach(f->line_iterator(1);;string pair) {
     string|zero key = 0;
     string|zero value = 0;
     sscanf(pair, "%s: %s", key, value);
-    if(key && value)
-      res[key] = String.trim_all_whites(value);
+    if(key && value && machine_id_keys[key])
+      res[key] = String.trim_all_whites(value)[..254];
   }
   f->close();
 
@@ -162,6 +165,10 @@ void parse_machine_id(string fn, mapping res)
       res->platform += " " + res->testname;
   }
 }
+
+//! The keys @[parse_machine_id] takes from the machine id file.
+constant machine_id_keys = (< "nodename", "sysname", "release", "version",
+                              "machine", "testname", "platform" >);
 
 //! Reads the contents of the main log at @[fn] and adds all the found
 //! tasks in the array tasks in @[res]. The array has the following
@@ -559,7 +566,8 @@ mapping parse_package() {
 
 string compute_dest_dir(mapping result)
 {
-  return web_dir + result->build+"_"+result->system;
+  // Numbers only: nothing from the package goes into the path.
+  return web_dir + (int)result->build + "_" + (int)result->system;
 }
 
 // Empty the work dir (the current directory) in Pike, whatever the
