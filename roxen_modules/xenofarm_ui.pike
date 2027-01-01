@@ -784,6 +784,13 @@ class TagEmitXF_Result {
   }
 }
 
+// A build the page asks for but the project doesn't have (of another
+// branch, or asked for without one) is not found.
+static void build_not_available()
+{
+  RXML_CONTEXT->set_misc(" _error", 404);
+}
+
 class TagXF_Details {
   inherit RXML.Tag;
   constant name = "xf-details";
@@ -810,7 +817,10 @@ class TagXF_Details {
 	RXML.parse_error("No build chosen (id or build+client).\n");
 
       Build b = p->get_build(build);
-      if(!b) RXML.run_error("Selected build no longer available.\n");
+      if(!b) {
+	build_not_available();
+	RXML.run_error("Selected build no longer available.\n");
+      }
       vars = b->get_details(client);
     }
   }
@@ -837,6 +847,11 @@ class TagEmitXF_Task {
       client = (int)m->client;
     }
     if(build && client) {
+      Build b = p->get_build(build);
+      if(!b) {
+	build_not_available();
+	return ({});
+      }
       array(int|Task) list;
       if(m->tasks=="leafs")
 	list = p->ordered_leaf_tasks;
@@ -847,7 +862,6 @@ class TagEmitXF_Task {
 	sort(list->sort_order, list);
 	list = list->id;
       }
-      Build b = p->get_build(build);
       array ret = ({});
       foreach( list, int task) {
 	ret += ({ b->get_task_entities(client, task) });
