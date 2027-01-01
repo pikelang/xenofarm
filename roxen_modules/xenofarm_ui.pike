@@ -465,8 +465,12 @@ protected class Project(string db, string project, string remote, string branch)
 	else
 	  tasks[ parent ]->add_child( t );
 	tasks[ t->id ] = t;
-	if(name=="build") build_task = (int)res->id;
-	if(name=="cov-build") cov_build_task = (int)res->id;
+	// The top tasks: a task of the same name further down (a result
+	// can name its tasks as it likes) mustn't take their place.
+	if(!parent && name=="build")
+	  build_task = (int)res->id;
+	if(!parent && name=="cov-build")
+	  cov_build_task = (int)res->id;
       }
       // Initialize paths
       top->init();
