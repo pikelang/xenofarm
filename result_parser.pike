@@ -938,18 +938,22 @@ bool process_package(string fn) {
     return false;
   }
 
-  store_result(result);
-
-  if(!store_files(fn, result)) {
-    processed_results[fn]=1;
+  if(!result->build) {
+    recover(fn, "nobuild", "No build id found.");
+    return false;
+  }
+  if(!result->system) {
+    recover(fn, "nosys", "No system info found.");
     return false;
   }
 
-  if(!rm(fn) ) {
-    write("Unable to remove %O\n", fn);
-    processed_results[fn]=1;
+  if(!store_files(fn, result))
     return false;
-  }
+
+  // Last, so that a parser stopping before this finds it again and
+  // finishes the job.
+  if(!rm(fn))
+    environment_failed("Unable to remove %O: %s\n", fn, strerror(errno()));
 
   return true;
 }
@@ -1074,42 +1078,141 @@ void remove_old_failed()
   }
 }
 
+// The file in a result dir with the SHA-256 of the package it was filed
+// from, to tell the same upload from a different one for the result.
+constant package_hash_file = ".xenofarm-package.sha256";
+
+string package_hash(string fn)
+{
+  Stdio.File f = Stdio.File();
+  if(!f->open(fn, "r"))
+    environment_failed("Unable to read %O: %s\n", fn, strerror(errno()));
+  object h = Crypto.SHA256();
+  while(string data = f->read(1024 * 1024)) {
+    if(!sizeof(data))
+      break;
+    h->update(data);
+  }
+  f->close();
+  return String.string2hex(h->digest());
+}
+
+// Moves the file from to to, copying it if they are on different file
+// systems. Returns false if that fails.
+protected int(0..1) move_file(string from, string to)
+{
+  if(mv(from, to))
+    return 1;
+  Stdio.File in = Stdio.File(), out = Stdio.File();
+  if(!in->open(from, "r") || !out->open(to, "wcx", 0644))
+    return 0;
+  while(1) {
+    string data = in->read(1024 * 1024);
+    if(!data)
+      return 0;
+    if(!sizeof(data))
+      break;
+    if(out->write(data) != sizeof(data))
+      return 0;
+  }
+  in->close();
+  return out->close();
+}
+
+// Where uploads for a result that is filed already wait, for an admin
+// to see why (the first upload for a result is the one kept). Named
+// <build>_<system>-<rest>: when the result is removed, the oldest of
+// them is processed in its place (requeue_duplicates()).
+string duplicates_dir()
+{
+  return result_dir + "dup/";
+}
+
+// Files the working dir's files in the result dir dest, all of them or
+// none: into dest.part, renamed to dest when complete.
+protected void file_result(string dest, string hash)
+{
+  string part = dest + ".part";
+  // Left by an attempt that stopped in the middle.
+  if(file_stat(part, 1) && !Stdio.recursive_rm(part))
+    environment_failed("Unable to remove %O: %s\n", part, strerror(errno()));
+  if(!mkdir(part))
+    environment_failed("Unable to create %O: %s\n", part, strerror(errno()));
+  foreach(get_dir("."), string f)
+    if(!move_file(f, part + "/" + f))
+      environment_failed("Unable to move %O to %O: %s\n",
+			 f, part, strerror(errno()));
+  if(Stdio.write_file(part + "/" + package_hash_file, hash + "\n") !=
+     sizeof(hash) + 1)
+    environment_failed("Unable to write in %O: %s\n", part, strerror(errno()));
+  if(!mv(part, dest))
+    environment_failed("Unable to rename %O to %O: %s\n",
+		       part, dest, strerror(errno()));
+}
+
+// Files the result in the working dir from the package fn: its files in
+// the result dir, then its rows in the database. The first upload for a
+// result is the one kept: another one the same is only stored in the
+// database again (it was sent twice, or an attempt stopped after filing
+// it), and a different one waits in duplicates_dir(). Returns false if
+// the package was set aside.
 bool store_files(string fn, mapping result)
 {
-  if(!result->build) {
-    recover(fn, "nobuild", "No build id found.");
-    return false;
-  }
-  if(!result->system) {
-    recover(fn, "nosys", "No system info found.");
-    return false;
-  }
-
   string dest = compute_dest_dir(result);
+  string hash = package_hash(fn);
 
-  if(Stdio.is_dir(dest)) {
-    recover(fn, "dup", sprintf("Result dir %O already exists.", dest));
-    return false;
-  }
-  Stdio.mkdirhier(dest);
-
-  int fail;
-  foreach(get_dir("."), string f) {
-    if( !.io.mv(f, dest+"/"+f) ) {
-      write("Failed to move %O to %O: %s\n", f, dest+"/"+f,
-	    strerror(errno()));
-      fail = 1;
+  if(file_stat(dest)) {
+    string filed = read_start(dest + "/" + package_hash_file);
+    if(!filed || String.trim_all_whites(filed) != hash) {
+      string dir = duplicates_dir();
+      string name = basename(fn);
+      string kept = dir + (int)result->build + "_" + (int)result->system +
+	"-" + (package_tries(name) >= 0 ? package_name_rest(name) : name);
+      clean_working_dir();
+      if(!Stdio.is_dir(dir) && !mkdir(dir))
+	environment_failed("Unable to create %O: %s\n", dir, strerror(errno()));
+      if(!mv(fn, kept))
+	environment_failed("Unable to rename %O to %O: %s\n",
+			   fn, kept, strerror(errno()));
+      write("%O is filed already from another upload; keeping %O.\n",
+	    dest, kept);
+      return false;
     }
-  }
+    debug("%O is filed already from this upload.\n", dest);
+  } else
+    file_result(dest, hash);
 
-  if(fail) {
-    // Do not try to recover from this error. It could be helpful to
-    // see which files remain.
-    write("Unable to move file(s) to %O. Keeping %O.\n", dest, fn);
-    return false;
-  }
-
+  store_result(result);
   return true;
+}
+
+// Moves the oldest upload waiting in duplicates_dir() for a result that
+// is no longer filed (removed by an admin) back to be processed.
+void requeue_duplicates()
+{
+  mapping(string:array(string)) queues = ([]);
+  foreach(get_dir(duplicates_dir()) || ({}), string name) {
+    if(sscanf(name, "%d_%d-%s", int build, int system, string rest) == 3)
+      queues[build + "_" + system] += ({ name });
+  }
+  foreach(queues; string key; array(string) queue) {
+    [int build, int system] = (array(int))(key / "_");
+    if(!configure_project(build))
+      continue;
+    string dest = compute_dest_dir(([ "build": build, "system": system ]));
+    if(file_stat(dest))
+      continue;
+    array(string) rests = map(queue, lambda(string n) {
+				       return (n / "-")[1..] * "-";
+				     });
+    sort(rests, queue);
+    string back = result_dir + "res" + rests[0];
+    if(mv(duplicates_dir() + queue[0], back))
+      write("%O is no longer filed; %O is processed for it.\n", dest, back);
+    else
+      write("Unable to rename %O to %O: %s\n",
+	    duplicates_dir() + queue[0], back, strerror(errno()));
+  }
 }
 
 void check_settings(void|int(0..1) no_result_dir) {
@@ -1164,6 +1267,13 @@ void check_settings(void|int(0..1) no_result_dir) {
       result_dir += "/";
     if(!file_stat(result_dir) || !file_stat(result_dir)->isdir) {
       write("Result directory %s does not exist.\n", result_dir);
+      exit(1);
+    }
+    // Made here rather than with the first duplicate, so that it can
+    // be watched for (for an admin to see why clients upload twice).
+    if(!dry_run && !Stdio.is_dir(duplicates_dir()) &&
+       !mkdir(duplicates_dir())) {
+      write("Unable to create %O: %s\n", duplicates_dir(), strerror(errno()));
       exit(1);
     }
   }
@@ -1271,6 +1381,9 @@ int main(int num, array(string) args) {
   while(keep_going) {
     int(0..1) got_any;
     remove_old_failed();
+    if(mixed err = catch(requeue_duplicates()))
+      write("Looking at %O failed:\n%s", duplicates_dir(),
+	    describe_backtrace(err));
     foreach(waiting_packages(), string name) {
       if(processed_results[result_dir + name])
 	continue;
