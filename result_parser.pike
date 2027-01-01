@@ -31,6 +31,13 @@ string post_script;
 
 int(0..1) verbose;
 int(0..1) dry_run;
+
+// How many hours a package set aside by recover() is kept in the result
+// dir for debugging before it's removed (--keep-failed); 0 keeps them.
+int keep_failed = 32;
+
+// The prefixes recover() sets packages aside with.
+constant failed_prefixes = ({ "nobuild", "nosys", "dup", "unpack" });
 int(0..1) keep_going = 1;
 
 // Result packages that we have already tried to process, but could
@@ -677,6 +684,28 @@ void recover(string fn, string prefix, string logmsg)
 }
 
 
+// Remove the packages recover() set aside more than keep_failed hours
+// ago, by when they were renamed (their ctime).
+void remove_old_failed()
+{
+  if(dry_run || keep_failed <= 0) return;
+  int limit = time() - keep_failed*3600;
+  foreach(get_dir(result_dir) || ({}), string f) {
+    if(!sizeof(filter(failed_prefixes, lambda(string p) {
+                                         return has_prefix(f, p);
+                                       })))
+      continue;
+    string fn = result_dir + f;
+    Stdio.Stat st = file_stat(fn, 1);
+    if(!st || !st->isreg || st->ctime > limit) continue;
+    if(rm(fn))
+      write("Removed %O, set aside more than %d hours ago.\n",
+            fn, keep_failed);
+    else
+      write("Unable to remove %O: %s\n", fn, strerror(errno()));
+  }
+}
+
 bool store_files(string fn, mapping result)
 {
   if(!result->build) {
@@ -793,6 +822,7 @@ int main(int num, array(string) args) {
     ({ "db",        Getopt.HAS_ARG, "--db"           }),
     ({ "dry",       Getopt.NO_ARG,  "--dry-run"      }),
     ({ "help",      Getopt.NO_ARG,  "--help"         }),
+    ({ "keepfailed", Getopt.HAS_ARG, "--keep-failed" }),
     ({ "once",      Getopt.NO_ARG,  "--once"         }),
     ({ "poll",      Getopt.HAS_ARG, "--poll"         }),
     ({ "resultdir", Getopt.HAS_ARG, "--result-dir"   }),
@@ -815,6 +845,10 @@ int main(int num, array(string) args) {
       case "help":
 	write(prog_doc);
 	return 0;
+
+      case "keepfailed":
+	keep_failed = (int)opt[1];
+	break;
 
       case "once":
 	once_only = 1;
@@ -862,6 +896,7 @@ int main(int num, array(string) args) {
 
   while(keep_going) {
     int(0..1) got_any;
+    remove_old_failed();
     foreach(sort(filter(get_dir(result_dir), has_prefix, "res")), string fn) {
       fn = result_dir + fn;
       if(processed_results[fn]) continue;
@@ -892,6 +927,10 @@ result_parser.pike <arguments> [<result files>]
 --dry-run    Do not store any results or alter any files outside
              of the working directory.
 --help       Displays this text.
+--keep-failed
+             How many hours to keep a result file that could not be
+             processed (renamed from res* to nobuild*, nosys*, dup* or
+             unpack*) before removing it. Default 32; 0 keeps them.
 --once       Run just once.
 --poll       How often the result directory is checked for new
              result files.
