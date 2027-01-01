@@ -927,6 +927,13 @@ array persistent_query( string q, mixed ... args ) {
 	sleep(1);
 	break;
       default:
+	// The connection isn't made again here, so a database that was
+	// restarted stays out of reach: exit, for whatever runs the server
+	// to start it again with a new connection.
+	if(try > max_query_tries) {
+	  write("The database can't be reached; exiting.\n");
+	  exit(1);
+	}
 	sleep(60);
 	if(!try%10) debug("Continue to try... (try %d)\n", try);
       }
@@ -934,6 +941,10 @@ array persistent_query( string q, mixed ... args ) {
   } while(err);
   return res;
 }
+
+// How many times persistent_query() tries a query before the server
+// exits: about 5 minutes.
+int max_query_tries = 10;
 
 // While a snapshot is being made, state/<branch>.export in the work
 // dir says which build it is for. The build's row says PASS from the
