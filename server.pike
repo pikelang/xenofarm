@@ -950,6 +950,16 @@ void export_failed(int buildid)
 
 void recover_interrupted_export()
 {
+  // Copies of snapshots a stopped server didn't finish (part_name()).
+  string dir = web_dir || expand_web_format();
+  if(!has_suffix(dir, "/"))
+    dir = dirname(dir) + "/";
+  foreach(get_dir(dir) || ({}), string f)
+    if(has_prefix(f, ".") && has_suffix(f, ".part")) {
+      write("Removing %O, a snapshot never finished.\n", dir + f);
+      rm(dir + f);
+    }
+
   string marker = export_marker();
   string data = Stdio.read_file(marker);
   if(!data)
@@ -1084,7 +1094,7 @@ void make_build(CommitId timestamp)
       filename += (build_name/"/")[-1];
   }
   Stdio.mkdirhier(dirname(filename));
-  if( !.io.mv(build_name, filename) ) {
+  if( !place_package(build_name, filename) ) {
     // Not the commit's fault: the build is made again at the next
     // start.
     write("Unable to move %s to %s: %s\n", build_name, filename,
@@ -1093,6 +1103,55 @@ void make_build(CommitId timestamp)
   }
   export_done();
   build_stored(filename);
+}
+
+// Copies the file from to to, the new file not readable by others until
+// it's complete. Returns false if that fails.
+protected int(0..1) copy_file(string from, string to)
+{
+  Stdio.File in = Stdio.File(), out = Stdio.File();
+  if(!in->open(from, "r") || !out->open(to, "wcx", 0600))
+    return 0;
+  while(1) {
+    string data = in->read(1024 * 1024);
+    if(!data)
+      return 0;
+    if(!sizeof(data))
+      break;
+    if(out->write(data) != sizeof(data))
+      return 0;
+  }
+  in->close();
+  if(!out->close())
+    return 0;
+  return !catch(chmod(to, 0644));
+}
+
+// The name a snapshot is copied to next to where it goes. It starts
+// with a dot, so it sorts before the snapshots' names, and clients
+// never take it for the latest.
+string part_name(string filename)
+{
+  return combine_path(dirname(filename), "." + basename(filename) + ".part");
+}
+
+// Puts the snapshot from in place as to, whole: clients fetch the
+// latest one by name, so where it can't be renamed there (the work dir
+// and the snapshots are often on different file systems), it's copied
+// under part_name() and renamed when complete. Returns false if that
+// fails.
+int(0..1) place_package(string from, string to)
+{
+  if(mv(from, to))
+    return 1;
+  string part = part_name(to);
+  rm(part);
+  if(!copy_file(from, part) || !mv(part, to)) {
+    rm(part);
+    return 0;
+  }
+  rm(from);
+  return 1;
 }
 
 // This function is called when a source build has been created and
