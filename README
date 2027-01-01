@@ -682,6 +682,15 @@ Arguments:
       How much the files of a result package may take together.
       Defaults to 8192.
 
+  --min-free=<GiB>
+      How much must be free on the file system with the web dir for
+      the parser to start on a package; until there is, packages wait
+      in the result directory, and the parser says why once an hour.
+      Defaults to 100.
+
+  --min-free-work=<GiB>
+      The same for the file system with the work dir. Defaults to 20.
+
   --poll=<seconds>
       How often the result directory is checked for new result files.
       Defaults to 60 seconds.

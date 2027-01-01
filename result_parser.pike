@@ -1085,6 +1085,56 @@ void remove_old_failed()
 // it again, since it got no answer.
 int abandoned_hours = 6;
 
+// How much free space the parser leaves, in bytes (--min-free and
+// --min-free-work, in GiB): it doesn't start on a package while the
+// file system it files results on, or the one with its working dir, has
+// less free than this. The file system with the results is often
+// shared, and when it fills up, everything on it stops.
+int min_free = 100 * 1024 * 1024 * 1024;
+int min_free_work = 20 * 1024 * 1024 * 1024;
+
+// The free space on the file system that path is on, in bytes, or -1
+// if it can't be found.
+int free_space(string path)
+{
+  mapping(string:int) st = filesystem_stat(path);
+  if(!st)
+    return -1;
+  return st->bavail * st->blocksize;
+}
+
+// The directory results are filed in: the web dir, or the part of
+// --web-format before its first format code.
+string|zero web_base_dir()
+{
+  if(web_format)
+    return (web_format / "%")[0];
+  return web_dir;
+}
+
+int last_space_warning;
+
+// Whether the file systems the parser writes to have room for another
+// package. Says why not, at most once an hour.
+int(0..1) enough_space()
+{
+  foreach(({ ({ web_base_dir(), min_free }),
+	     ({ work_dir, min_free_work }) }), [string dir, int limit]) {
+    if(!dir)
+      continue;
+    int free = free_space(dir);
+    if(free >= 0 && free < limit) {
+      if(time() - last_space_warning >= 3600) {
+	write("Waiting for space: %O has %d GiB free, less than %d GiB.\n",
+	      dir, free / (1024 * 1024 * 1024), limit / (1024 * 1024 * 1024));
+	last_space_warning = time();
+      }
+      return 0;
+    }
+  }
+  return 1;
+}
+
 void remove_abandoned_uploads()
 {
   if(dry_run)
@@ -1330,6 +1380,8 @@ int main(int num, array(string) args) {
     ({ "help",      Getopt.NO_ARG,  "--help"         }),
     ({ "keepfailed", Getopt.HAS_ARG, "--keep-failed" }),
     ({ "maxunpacked", Getopt.HAS_ARG, "--max-unpacked" }),
+    ({ "minfree",   Getopt.HAS_ARG, "--min-free"     }),
+    ({ "minfreework", Getopt.HAS_ARG, "--min-free-work" }),
     ({ "once",      Getopt.NO_ARG,  "--once"         }),
     ({ "poll",      Getopt.HAS_ARG, "--poll"         }),
     ({ "resultdir", Getopt.HAS_ARG, "--result-dir"   }),
@@ -1355,6 +1407,14 @@ int main(int num, array(string) args) {
 
       case "keepfailed":
 	keep_failed = (int)opt[1];
+	break;
+
+      case "minfree":
+	min_free = (int)opt[1] * 1024 * 1024 * 1024;
+	break;
+
+      case "minfreework":
+	min_free_work = (int)opt[1] * 1024 * 1024 * 1024;
 	break;
 
       case "maxunpacked":
@@ -1414,6 +1474,8 @@ int main(int num, array(string) args) {
     foreach(waiting_packages(), string name) {
       if(processed_results[result_dir + name])
 	continue;
+      if(!dry_run && !enough_space())
+	break;
       take_package(name);
       got_any = 1;
       if (once_only || !keep_going)
@@ -1449,6 +1511,11 @@ result_parser.pike <arguments> [<result files>]
              How many MiB the files of a result package may take
              together. A larger package is set aside as bad*. Default
              8192.
+--min-free   How many GiB must be free on the file system with the web
+             dir for the parser to start on a package. Default 100.
+--min-free-work
+             The same for the file system with the work dir. Default
+             20.
 --once       Run just once.
 --poll       How often the result directory is checked for new
              result files.
