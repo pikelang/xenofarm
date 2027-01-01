@@ -63,6 +63,80 @@ void debug(string msg, mixed ... args) {
     write("[" + Calendar.ISO.now()->format_tod() + "] "+msg, @args);
 }
 
+// The longest line the parser reads from a package's files; the rest of
+// a longer line is left out. Packages come from anywhere, and a line is
+// read into memory whole.
+int max_line = 65536;
+
+//! Reads the lines of an open file, each cut to @[max_line] bytes, so
+//! that a package's files are read with bounded memory.
+class LineReader
+{
+  protected Stdio.File f;
+  protected int(0..1) trim;
+  protected string buf = "";
+  protected array(string) lines = ({});
+  protected int pos, eof, skipping;
+
+  //! With @[trim], carriage returns at the ends of lines are removed.
+  protected void create(Stdio.File f, int(0..1)|void trim)
+  {
+    this::f = f;
+    this::trim = trim;
+  }
+
+  //! Returns the next line, without its newline, or 0 at the end.
+  string|zero next_line()
+  {
+    while(pos >= sizeof(lines)) {
+      if(eof)
+	return 0;
+      lines = ({});
+      pos = 0;
+      string data = f->read(65536);
+      if(!data || !sizeof(data)) {
+	eof = 1;
+	if(sizeof(buf) && !skipping)
+	  lines = ({ buf });
+	buf = "";
+	continue;
+      }
+      array(string) parts = (buf + data) / "\n";
+      buf = parts[-1];
+      parts = parts[..<1];
+      // The rest of a line that was too long.
+      if(skipping && sizeof(parts)) {
+	parts = parts[1..];
+	skipping = 0;
+      }
+      if(sizeof(buf) > max_line) {
+	if(!skipping)
+	  parts += ({ buf });
+	skipping = 1;
+	buf = "";
+      }
+      lines = map(parts, lambda(string l) {
+			   l = l[..max_line-1];
+			   if(trim && has_suffix(l, "\r"))
+			     l = l[..<1];
+			   return l;
+			 });
+    }
+    return lines[pos++];
+  }
+}
+
+// At most the first max_line bytes of the file fn, or 0.
+string|zero read_start(string fn)
+{
+  Stdio.File f = Stdio.File();
+  if(!f->open(fn, "r"))
+    return 0;
+  string data = f->read(max_line);
+  f->close();
+  return data;
+}
+
 Sql.Sql get_db()
 {
   if (!sqlurl || (xfdb && (xfdb->ping() >= 0))) {
@@ -117,8 +191,7 @@ array persistent_query( string q, mixed ... args ) {
 //! on the first line of the file to the @[res] mapping under the key
 //! "build". The value will be casted to an int.
 void parse_build_id(string fn, mapping res) {
-  //TODO: pelix had a local hack to limit this to 65k
-  string file = Stdio.read_file(fn);
+  string file = read_start(fn);
   if(!file || !sizeof(file)) {
     werror("Failed to read buildid.\n");
     return;
@@ -129,10 +202,9 @@ void parse_build_id(string fn, mapping res) {
 }
 
 //! Reads the contents of the machine id file @[fn] and adds the key-
-//! value pairs in it to the @[res] mapping. If several pairs with the same
-//! key is defined in the file, the last one is added. Previous values
-//! in the @[res] mapping (eg. build) will be overwritten if their keys are
-//! present in the machine id file.
+//! value pairs in it with the keys in @[machine_id_keys] to the @[res]
+//! mapping. If several pairs with the same key is defined in the file,
+//! the last one is added.
 //!
 //! If the @[res] mapping contains the keys sysname, release, machine and
 //! not the key platform, after importing all keys from the machine id file,
@@ -147,7 +219,8 @@ void parse_machine_id(string fn, mapping res)
   // Only these keys, which describe the client: the file comes from the
   // client, and res also holds what the parser found (build, status,
   // tasks), which the file mustn't set.
-  foreach(f->line_iterator(1);;string pair) {
+  LineReader lines = LineReader(f, 1);
+  while(string pair = lines->next_line()) {
     string|zero key = 0;
     string|zero value = 0;
     sscanf(pair, "%s: %s", key, value);
@@ -213,7 +286,8 @@ void parse_log(string fn, mapping res)
 
   int push_next;
   string pending_pop;
-  foreach(f->line_iterator(1);int pos; string line) {
+  LineReader lines = LineReader(f, 1);
+  for(int pos = 0; string line = lines->next_line(); pos++) {
     if (!pos) {
       if (line != "FORMAT 2") {
 	debug("Log format not \"FORMAT 2\" (%O).\n", line);
@@ -230,7 +304,9 @@ void parse_log(string fn, mapping res)
 
       string begun = begin->pop();
       int time;
-      if(catch(time = Calendar.ISO.dwim_time(line)->unix_time()
+      // dwim_time() takes long on long strings; times are short.
+      if(sizeof(line) > 64 || sizeof(begun) > 64 ||
+	 catch(time = Calendar.ISO.dwim_time(line)->unix_time()
 	       - Calendar.ISO.dwim_time(begun)->unix_time())
       || time < 0)
         {
@@ -265,6 +341,19 @@ void parse_log(string fn, mapping res)
 	  debug("Task contains forbidden character '/'.\n");
 	  return;
         }
+	// Task names become rows and columns for every result shown, so
+	// only short, plain ones, not nested too deep, and not too many.
+	string plain;
+	sscanf(task, "%[-A-Za-z0-9_.+]", plain);
+	if(plain != task || sizeof(task) > 64) {
+	  debug("Task name %O not allowed.\n", task);
+	  return;
+	}
+	if(sizeof(tasks) >= max_task_depth ||
+	   sizeof(res->tasks) + sizeof(tasks) >= max_tasks) {
+	  debug("Too many tasks, or nested too deep.\n");
+	  return;
+	}
         tasks->push(task);
 	push_next = 1;
         continue;
@@ -305,6 +394,10 @@ void parse_log(string fn, mapping res)
       res->status = badness ? "WARN" : "PASS";
 }
 
+// The most tasks a main log may have, and how deep they may nest.
+int max_tasks = 500;
+int max_task_depth = 8;
+
 void low_count_compilation_warnings(array x)
 {
   if(x[0]==compilation_step_name)
@@ -330,8 +423,9 @@ int count_warnings(string fn)
 
   int warnings;
 
+  LineReader lines = LineReader(f);
  newline:
-  foreach(f->line_iterator();;string line) {
+  while(string line = lines->next_line()) {
     line = lower_case(line);
     if( has_value(line, "warning")||has_value(line, "(w)") ) {
       foreach(ignored_warnings, string ignore)

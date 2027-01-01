@@ -63,7 +63,7 @@ constant removed_warnings = ({
 
 void parse_build_id(string fn, mapping res) {
   //TODO: pelix had a local hack to limit this to 65k  
-  string file = Stdio.read_file(fn);
+  string file = read_start(fn);
   if(!file || !sizeof(file)) {
     debug("No %s in result package.\n", fn);
     return;
@@ -181,10 +181,13 @@ void low_count_compilation_warnings(array x)
   }
 
   if (x[0] == "post_build/doc/extract_autodoc") {
-    string log = Stdio.read_bytes("extract_autodoc.txt");
-    if (log) {
+    Stdio.File log = Stdio.File();
+    if (log->open("extract_autodoc.txt", "r")) {
       int failures;
-      sscanf(log, "%*s\nResolution failed for %d symbols.", failures);
+      LineReader lines = LineReader(log);
+      while (string line = lines->next_line())
+	sscanf(line, "Resolution failed for %d symbols.", failures);
+      log->close();
       if (failures) {
         x[3] += failures;
       }
@@ -209,8 +212,9 @@ int count_warnings(string fn) {
     }
     out->write("<pre><a href='#bottom'>Bottom of file</a>\n");
 
+    LineReader lines = LineReader(f, 1);
   newline:
-    foreach(f->line_iterator(1); int n; string line) {
+    while(string line = lines->next_line()) {
       string lc_line=lower_case(line);
       line = _Roxen.html_encode_string(line);
       
