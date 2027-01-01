@@ -93,6 +93,7 @@ class TimeStampCommitId
 
   int create_build_id()
   {
+    export_started(unix_time(), "");
     persistent_query("INSERT INTO build\n"
 		     "SET time = %d, export = 'PASS',\n"
 		     "project = %s, remote = %s, branch = %s",
@@ -159,6 +160,7 @@ class Sha1CommitId
     if(build_time == 0)
       build_time = time();
 
+    export_started(unix_time(), commit_id);
     persistent_query("INSERT INTO build\n"
 		     "SET time = %d, export='PASS', commit_id = %s,\n"
 		     "    project = %s, remote = %s, branch = %s",
@@ -903,6 +905,75 @@ array persistent_query( string q, mixed ... args ) {
   return res;
 }
 
+// While a snapshot is being made, state/<branch>.export in the work
+// dir says which build it is for. The build's row says PASS from the
+// start, and a new build is only made for a new commit, so a build
+// whose snapshot a stopped server didn't finish (killed, crashed, or
+// stopped in the middle of the export, which kills the export) is
+// removed at the next start (recover_interrupted_export()), and its
+// commit made again.
+string export_marker()
+{
+  return "state/" + replace(branch, "/", "%") + ".export";
+}
+
+void export_started(int build_time, string commit_id)
+{
+  string marker = export_marker();
+  string data = build_time + " " + commit_id + "\n";
+  if(Stdio.write_file(marker + ".new", data) != sizeof(data) ||
+     !mv(marker + ".new", marker)) {
+    write("Unable to write %O: %s\n",
+	  combine_path(getcwd(), marker), strerror(errno()));
+    exit(1);
+  }
+}
+
+void export_done()
+{
+  rm(export_marker());
+}
+
+// The export for buildid failed. Unless the server was asked to stop
+// in the middle of it, which killed the export, the commit is to blame:
+// the build is marked FAIL. Otherwise it's made again at the next
+// start.
+void export_failed(int buildid)
+{
+  if(!keep_going) {
+    debug("The export was stopped; it is made again at the next start.\n");
+    return;
+  }
+  persistent_query("UPDATE build SET export='FAIL' WHERE id=%d", buildid);
+  export_done();
+}
+
+void recover_interrupted_export()
+{
+  string marker = export_marker();
+  string data = Stdio.read_file(marker);
+  if(!data)
+    return;
+  int build_time;
+  string commit_id = "";
+  sscanf(data, "%d %s\n", build_time, commit_id);
+  if(build_time) {
+    write("The snapshot of %s at %d%s was never finished; making it again.\n",
+	  branch, build_time, sizeof(commit_id) ? " (" + commit_id + ")" : "");
+    if(sizeof(commit_id))
+      persistent_query("DELETE FROM build\n"
+		       "WHERE project=%s AND remote=%s AND branch=%s\n"
+		       "  AND time=%d AND commit_id=%s",
+		       project, remote, branch, build_time, commit_id);
+    else
+      persistent_query("DELETE FROM build\n"
+		       "WHERE project=%s AND remote=%s AND branch=%s\n"
+		       "  AND time=%d",
+		       project, remote, branch, build_time);
+  }
+  rm(marker);
+}
+
 string fmt_time(int t) {
   if(t<60)
     return sprintf("%02d seconds", t);
@@ -983,7 +1054,7 @@ string make_build_low(CommitId latest_checkin)
 
   set_status("Creating source code dist.");
   if (!transform_source(client->module(), name, (string)buildid)) {
-    persistent_query("UPDATE build SET export='FAIL' WHERE id=%d", buildid);
+    export_failed(buildid);
     return 0;
   }
 
@@ -1013,11 +1084,15 @@ void make_build(CommitId timestamp)
       filename += (build_name/"/")[-1];
   }
   Stdio.mkdirhier(dirname(filename));
-  if( !.io.mv(build_name, filename) )
+  if( !.io.mv(build_name, filename) ) {
+    // Not the commit's fault: the build is made again at the next
+    // start.
     write("Unable to move %s to %s: %s\n", build_name, filename,
 	  strerror(errno()));
-  else
-    build_stored(filename);
+    exit(1);
+  }
+  export_done();
+  build_stored(filename);
 }
 
 // This function is called when a source build has been created and
@@ -1307,6 +1382,10 @@ int main(int num, array(string) args)
   branch = branches[0];
 
   check_settings();
+
+  foreach(branches, branch)
+    recover_interrupted_export();
+  branch = branches[0];
 
   signal(signum("TERM"), got_termination_request);
   signal(signum("INT"), got_termination_request);
