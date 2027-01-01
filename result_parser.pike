@@ -1076,6 +1076,33 @@ void remove_old_failed()
     else
       write("Unable to remove %O: %s\n", fn, strerror(errno()));
   }
+  remove_abandoned_uploads();
+}
+
+// How many hours an upload the web server is receiving (tmp*) may go
+// unwritten before it counts as abandoned and is removed: the upload
+// stopped, or the web server did in the middle of it. Its client sends
+// it again, since it got no answer.
+int abandoned_hours = 6;
+
+void remove_abandoned_uploads()
+{
+  if(dry_run)
+    return;
+  int limit = time() - abandoned_hours*3600;
+  foreach(get_dir(result_dir) || ({}), string f) {
+    if(!has_prefix(f, "tmp"))
+      continue;
+    string fn = result_dir + f;
+    Stdio.Stat st = file_stat(fn, 1);
+    if(!st || !st->isreg || st->mtime > limit)
+      continue;
+    if(rm(fn))
+      write("Removed %O, an upload abandoned more than %d hours ago.\n",
+            fn, abandoned_hours);
+    else
+      write("Unable to remove %O: %s\n", fn, strerror(errno()));
+  }
 }
 
 // The file in a result dir with the SHA-256 of the package it was filed
