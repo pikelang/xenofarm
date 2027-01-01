@@ -4,6 +4,10 @@
 // By Martin Nilsson
 // Made useable on its own by Per Cederqvist
 
+#if !constant(zero)
+typedef int(0..0) zero;
+#endif
+
 Sql.Sql xfdb;
 
 constant checkin_state_file = "state/checkin.timestamp";
@@ -498,7 +502,7 @@ class GitClient {
 
     string buf = "";
     FirstWanted wanted = FirstWanted();
-    string res = 0;
+    string|zero res = 0;
 
     while(string x = stdout.read(8096, 1)) {
       if( !strlen(x) )
