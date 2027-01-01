@@ -170,12 +170,13 @@ static void done_with_put( array(object) id_arr ) {
 
   [to, from ,id] = id_arr;
   string fn = to->query_id();
+  int left = putting[from];
 
   to->close();
   from->set_blocking();
   m_delete(putting, from);
 
-  if (putting[from] && (putting[from] != 0x7fffffff)) {
+  if (left && (left != 0x7fffffff)) {
     // Truncated!
     id->send_result(http_low_answer(400,
                                     "Bad Request - "
