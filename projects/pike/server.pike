@@ -165,6 +165,11 @@ Possible arguments:
                (5 minutes).
 --min-distance The enforced minimum distance between to builds.
                Defaults to 7200 seconds (two hours).
+--min-free     How many GiB must be free on the file system with the
+               snapshots for a new snapshot to be made. Default 100.
+--min-free-work
+               The same for the file system with the work dir.
+               Default 20.
 --poll         How often the CVS is queried for new checkins.
                Defaults to 60 seconds.
 --verbose      Send messages about everything that happens to stdout.

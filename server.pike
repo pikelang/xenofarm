@@ -1219,6 +1219,51 @@ mapping(string:string) extra_web_formats()
   return ([ ]);
 }
 
+// How much free space the server leaves, in bytes (--min-free and
+// --min-free-work, in GiB): it doesn't start on a snapshot while the
+// file system it puts snapshots on, or the one with its work dir, has
+// less free than this. The file system with the snapshots is often
+// shared, and when it fills up, everything on it stops.
+int min_free = 100 * 1024 * 1024 * 1024;
+int min_free_work = 20 * 1024 * 1024 * 1024;
+
+// The free space on the file system that path is on, in bytes, or -1
+// if it can't be found.
+int free_space(string path)
+{
+  mapping(string:int) st = filesystem_stat(path);
+  if(!st)
+    return -1;
+  return st->bavail * st->blocksize;
+}
+
+int last_space_warning;
+
+// Whether the file systems the server writes to have room for another
+// snapshot. Says why not, at most once an hour.
+int(0..1) enough_space()
+{
+  string dir = web_dir || expand_web_format();
+  if(!has_suffix(dir, "/"))
+    dir = dirname(dir) + "/";
+  foreach(({ ({ dir, min_free }), ({ work_dir, min_free_work }) }),
+	  [string path, int limit]) {
+    if(!path)
+      continue;
+    int free = free_space(path);
+    if(free >= 0 && free < limit) {
+      if(time() - last_space_warning >= 3600) {
+	write("Waiting for space: %O has %d GiB free, less than %d GiB.\n",
+	      path, free / (1024 * 1024 * 1024),
+	      limit / (1024 * 1024 * 1024));
+	last_space_warning = time();
+      }
+      return 0;
+    }
+  }
+  return 1;
+}
+
 // Derived server scripts can override this to eg support different
 // min distances for different branches, or for different times of
 // the day.
@@ -1360,6 +1405,8 @@ int main(int num, array(string) args)
     ({ "force",       Getopt.NO_ARG,  "--force"        }),
     ({ "help",        Getopt.NO_ARG,  "--help"         }),
     ({ "latency",     Getopt.HAS_ARG, "--latency"      }),
+    ({ "minfree",     Getopt.HAS_ARG, "--min-free"     }),
+    ({ "minfreework", Getopt.HAS_ARG, "--min-free-work" }),
     ({ "module",      Getopt.HAS_ARG, "--cvs-module"   }),
     ({ "reponame",    Getopt.HAS_ARG, "--repo-name" }),
     ({ "once",        Getopt.NO_ARG,  "--once"         }),
@@ -1402,6 +1449,14 @@ int main(int num, array(string) args)
 
       case "latency":
 	checkin_latency = (int)opt[1];
+	break;
+
+      case "minfree":
+	min_free = (int)opt[1] * 1024 * 1024 * 1024;
+	break;
+
+      case "minfreework":
+	min_free_work = (int)opt[1] * 1024 * 1024 * 1024;
 	break;
 
       case "module":
@@ -1571,7 +1626,12 @@ int main(int num, array(string) args)
 	{
 	  branch_sleep_for =
 	    nonblocking ? 0 : latest_checkin->pending_latency();
-	  if(!branch_sleep_for)
+	  if(!branch_sleep_for && !enough_space())
+	  {
+	    set_status("Waiting for free space.");
+	    branch_sleep_for = checkin_poll;
+	  }
+	  else if(!branch_sleep_for)
 	  {
 	    make_build(latest_checkin);
 	    latest_build = get_latest_build();
@@ -1646,6 +1706,11 @@ Possible arguments:
                (5 minutes).
 --min-distance The enforced minimum distance between to builds.
                Defaults to 7200 seconds (two hours).
+--min-free     How many GiB must be free on the file system with the
+               snapshots for a new snapshot to be made. Default 100.
+--min-free-work
+               The same for the file system with the work dir.
+               Default 20.
 --once         Run just once.
 --non-blocking Never sleep.  Implies --once, but may exit earlier.
                Prints SLEEP_NEED or COMMIT_NEED on the last line when
