@@ -135,6 +135,11 @@ protected int verify_log_failures(Stdio.File f)
 
 void parse_log(string fn, mapping res)
 {
+  // makelog.html is this parser's own page (count_warnings() makes it
+  // from compilelog.txt, encoded), and is served as a page: never one
+  // from the package.
+  rm("makelog.html");
+
   ::parse_log(fn, res);
 
   // We sometimes get empty _core-files.

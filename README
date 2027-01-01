@@ -665,6 +665,17 @@ using updatehtml" chapter.
 Note that the Xenofarm UI module has not yet been updated to support
 more than one project or branch in the same database.
 
+Serve the result files themselves (the result parser's web dir) with
+the "Xenofarm: Results" module (xenofarm_results.pike), not with a
+plain filesystem module. Anyone can upload a result, and Roxen's file
+extension modules, such as the RXML parser, handle every file a
+filesystem module returns: an uploaded .rxml or .html file would run
+as RXML on the server. The Results module never hands its files to
+them, serves only regular files and directories (no symbolic links or
+dot files), and sends every file with Content-Security-Policy: sandbox
+and X-Content-Type-Options: nosniff, so that a browser never runs one
+as a page of the site.
+
 
 8.1. RXML Tag documentation
 
