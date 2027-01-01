@@ -483,8 +483,10 @@ machineid.txt
 
   New identifiers might be added in new versions of the client.
   Unknown identifiers should not cause a fatal error in the
-  result parser. They are available in the result mapping in the
-  result_parser.pike program as any other identifier-value pair.
+  result parser. The generic result_parser.pike takes only sysname,
+  release, version, machine, nodename, testname and platform into its
+  result mapping (machine_id_keys), so that a package can't set what
+  the parser finds itself, such as the build.
 
 buildid.txt
   This file is a copy of the buildid.txt file in the build package.
@@ -520,7 +522,8 @@ the result parser. The result parser is a fairly simplistic script
 that checks the in directory for new files at given intervals, and if
 a new result package is found does the following:
 
- 1. Unzips and untars the package into a working directory.
+ 1. Unzips and untars the package into a working directory (in Pike,
+    taking only regular files; see 7.1).
  2. Retrieves the build id.
  3. Retrieves the machine id, eg. the host name and uname of the
     client machine.
@@ -528,10 +531,43 @@ a new result package is found does the following:
     compilation and verification but not packaging, and calculates an
     overall result for the result.
  5. Counts the number of compilation warnings.
- 6. Stores the results of the parsing in a database.
- 7. Moves the log files to a directory reachable from the front end
-    web server.
+ 6. Moves the log files to a directory reachable from the front end
+    web server, all of them or none (into <dir>.part, renamed to <dir>
+    when complete).
+ 7. Stores the results of the parsing in a database.
  8. Deletes the uploaded package.
+
+Packages come from anyone who can reach the upload URL, so the parser
+takes nothing from a package that it doesn't check, and a package must
+not be able to stop it. A package's name in the result directory says
+where it is:
+
+  res<rest>          Uploaded, waiting.
+  try<n>-<rest>      Being processed, attempt n. Found at the parser's
+                     next start if it stopped in the middle of the
+                     package (crashed, or was killed), and tried again.
+  crash<rest>        The parser stopped in the middle of it 3 times.
+  bad<rest>          Refused: something other than regular files, a
+                     name with a slash, the same name twice, or over
+                     the limits (7.1).
+  unpack<rest>       Not a gzipped tar archive, or a damaged one.
+  nobuild<rest>      No build id that is in the database.
+  nosys<rest>        No machine id.
+  dup/<build>_<system>-<rest>
+                     Another upload for a result that is filed
+                     already, kept for an admin: the first upload for
+                     a result is the one kept. If the result dir is
+                     removed, the oldest of these is processed in its
+                     place. (The same upload again is only stored in
+                     the database again, and removed.)
+  tmp<rest>          Being uploaded (xenofarm_fs); removed if not
+                     written for 6 hours.
+
+crash, bad, unpack, nobuild and nosys packages are kept for debugging
+and removed after --keep-failed hours. An error in a package makes it
+count as an attempt; when the database can't be reached, or writing a
+file fails, the parser exits without counting the attempt, for
+whatever restarts it (such as systemd) to try again.
 
 The heuristics for calculating the overall result in step 4 is as
 follows: If the task "build" doesn't pass, the result failed. If
@@ -543,9 +579,16 @@ state "WARN".
 
 This section documents how a result package should look like when the
 generic result_parser.pike script is used. It should be a gzipped tar
-file that contains a number of files. It must not contain any
-directory, since such tars will not be opened for security reasons.
-The following files have special meaning in the generic result parser:
+file that contains a number of files. It must contain only regular
+files, at its top level: a package with a directory, a link, a
+device or a FIFO, a name with a slash, or the same name twice, is
+refused. Dot files, and files whose names have characters other than
+letters, digits and "-_.+,=@~", are left out. At most 1000 files,
+taking at most 8 GiB together (--max-unpacked), and lines of at most
+64 KiB (the rest of a longer line is ignored). The files are filed
+under their own names, whatever they contain, so serve them so that
+nothing in them can run (see 8). The following files have special
+meaning in the generic result parser:
 
 buildid.txt
   The first line of this file should contain the build id, which is
@@ -554,7 +597,7 @@ buildid.txt
 
 machineid.txt
   This file is always produced and included by the Xenofarm client.
-  The format of this file is described in section 6. If duplicates of
+  The format of this file is described in section 5. If duplicates of
   a key is found, the last value will be used. It is thus possible to
   override the generated values by adding an additional keypair in the
   config/contact.txt file.
@@ -569,7 +612,7 @@ mainlog.txt
     end       := result "\n" timestamp "\n"
     result    := "PASS" | "FAIL" | "WARN" (" " warnings)?
     version   := [0-9]+
-    task      := [_a-ZA-Z0-9]+
+    task      := [-_.+a-zA-Z0-9]{1,64}
     warnings  := [0-9]+
     timestamp := [-.:/0-9a-zA-Z ]+
 
@@ -579,7 +622,9 @@ mainlog.txt
   the same supertask must have unique names. "warnings" is a numeric
   value of the number of warnings encountered. "timestamp" is the
   output from the date command in the "C" locale, preferably in the
-  GMT timezone. It is recommended that "timestamp" is created by
+  GMT timezone. A timestamp over 64 characters isn't parsed. Tasks may
+  nest at most 8 deep, and a log may have at most 500 of them. It is
+  recommended that "timestamp" is created by
   running
 
     TZ=GMT LC_ALL=C date
@@ -628,6 +673,15 @@ Arguments:
   --help
       Displays a summary of the available arguments and their use.
 
+  --keep-failed=<hours>
+      How many hours a package that could not be processed (crash*,
+      bad*, unpack*, nobuild*, nosys*) is kept before it is removed.
+      Defaults to 32; 0 keeps them.
+
+  --max-unpacked=<MiB>
+      How much the files of a result package may take together.
+      Defaults to 8192.
+
   --poll=<seconds>
       How often the result directory is checked for new result files.
       Defaults to 60 seconds.
@@ -645,9 +699,8 @@ Arguments:
       argument is mandatory, unless --dry-run has been issued.
 
   --work-dir=<path>
-      Where temporary files should be put. This directory needs to be
-      emptied before the script is started. This argument is
-      mandatory.
+      Where temporary files should be put. Anything in it when the
+      result parser starts is removed. This argument is mandatory.
 
 
 8. The Result Interface using Roxen WebServer
