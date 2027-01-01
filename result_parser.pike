@@ -566,13 +566,22 @@ void clean_working_dir()
   }
 }
 
+// A package that can't be unpacked won't unpack the next time either:
+// set it aside like the packages recover() keeps, not to be tried again.
+void unpack_failed(string fn)
+{
+  processed_results[fn]=1;
+  if(!dry_run)
+    recover(fn, "unpack", "Unable to unpack.");
+}
+
 bool unpack_package(string fn)
 {
   Stdio.File f=Stdio.File("tmp", "wtc");
   if(Process.create_process( ({ "gunzip", "-c", fn }),
 			     ([ "stdout" : f ]) )->wait()) {
     write("Unable to decompress %O to %O.\n", fn, getcwd());
-    processed_results[fn]=1;
+    unpack_failed(fn);
     return false;
   }
   f->close();
@@ -595,7 +604,7 @@ bool unpack_package(string fn)
     if (bad) {
       write("Refusing to process %O since %s contains a slash.\n", fn,
             String.implode_nicely(filter(content/"\n", has_value, "/")) );
-      processed_results[fn]=1;
+      unpack_failed(fn);
       return false;
     }
   }
@@ -603,7 +612,7 @@ bool unpack_package(string fn)
   Process.create_process( ({ "tar", "xf", "tmp" }), ([]) )->wait();
   if(!sizeof(get_dir("."))) {
     write("Unable to unpack %O to %O\n", fn, getcwd());
-    processed_results[fn]=1;
+    unpack_failed(fn);
     return false;
   }
 
