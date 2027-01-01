@@ -624,8 +624,12 @@ bool process_package(string fn) {
 
   clean_working_dir();
 
-  if( !unpack_package(fn) )
+  if( !unpack_package(fn) ) {
+    // Don't leave a partial package behind: check_settings() refuses
+    // to start with anything in the working dir.
+    clean_working_dir();
     return false;
+  }
 
   mapping result = parse_package();
   if(dry_run) {
