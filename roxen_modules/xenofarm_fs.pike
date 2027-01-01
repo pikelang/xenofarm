@@ -13,9 +13,10 @@ packages can be fetched by the clients. It also provides a redirect from
 <tt><i>mountpoint</i>/latest</tt> to the most recent build. The time stamps are
 parsed from the file names (project-YYYYMMDD-hhmmss.tar.gz) and not from file
 stats. At <tt><i>mountpoint</i>/result</tt> this module also accepts HTTP PUTs
-of finished results. These will be named as
-res<i>&lt;timestamp&gt;</i>-<i>&lt;counter&gt;</i>.tar.gz, e g
-res1028172584_4.tar.gz. The counter wraps at 10.";
+of finished results. They are named res, the time, the server's process id
+and a random part, e g res1028172584_4711_9f86d081.tar.gz. Roxen keeps a
+request's whole body in memory, so set the port's <i>Request data size
+limit</i> to a little more than the largest result a client sends.";
 constant module_unique = 0;
 
 protected void create() {
@@ -31,6 +32,11 @@ protected void create() {
   defvar( "resultpath", "NONE", "Result search path",
 	  TYPE_DIR|VAR_INITIAL|VAR_NO_DEFAULT,
 	  "The directory where uploaded results will be stored." );
+
+  defvar( "minfree", 20, "Minimum free space (GiB)", TYPE_INT,
+	  "Uploads are refused while the file system with the result "
+	  "search path has less free space than this. They get 503 "
+	  "Service Unavailable, and clients send them again later." );
 }
 
 protected string truncate(string path, int max_len)
@@ -75,9 +81,6 @@ string info()
 protected string mountpoint;
 protected string distpath;
 protected string resultpath;
-
-// Counter to prevent upload name clashes
-protected int file_counter;
 
 // Info about the latest source distribution
 protected string latest;
@@ -129,71 +132,71 @@ protected int dist_mtime(string f) {
 }
 
 
-// PUT stuff
+// Receiving results
 
-protected mapping(object:int) putting = ([]);
-
-protected void got_put_data( array(object) id_arr, string data ) {
-  object to;
-  object from;
-  object id;
-
-  [to, from ,id] = id_arr;
-
-  // Truncate last block
-  data = data[..putting[from]];
-
-  int bytes = to->write(data);
-
-  if(bytes < sizeof(data)) {
-    // Out of disk.
-    to->close();
-    from->set_blocking();
-    m_delete(putting, from);
-    id->send_result(http_low_answer(413, "Disk is full."));
-    return;
-  }
-
-  if(putting[from] != 0x7fffffff)
-    putting[from] -= bytes;
-
-  if(putting[from] <= 0) {
-    putting[from] = 0;
-    done_with_put( id_arr );
-  }
+// The free space on the file system that path is on, in bytes, or -1
+// if it can't be found.
+protected int free_space(string path)
+{
+  mapping(string:int) st = filesystem_stat(path);
+  if (!st)
+    return -1;
+  return st->bavail * st->blocksize;
 }
 
-protected void done_with_put( array(object) id_arr ) {
-  object to;
-  object from;
-  object id;
+// Receives an uploaded result. Roxen has read the request's whole body
+// by now (up to the port's Request data size limit), so it is written
+// whole, under a name no other upload has (the time, this process and a
+// random part, created exclusively: several instances of this module
+// can share the result search path), renamed to res<...> for the result
+// parser, and only then acknowledged.
+protected mapping receive_result(RequestID id)
+{
+  if (id->method != "PUT")
+    return Roxen.http_low_answer(405, "Results are uploaded with PUT.") +
+      ([ "extra_heads": ([ "Allow": "PUT" ]) ]);
 
-  [to, from ,id] = id_arr;
-  string fn = to->query_id();
-  int left = putting[from];
+  string data = id->data || "";
+  if (!sizeof(data))
+    return Roxen.http_low_answer(400, "Bad Request - No data.");
 
-  to->close();
-  from->set_blocking();
-  m_delete(putting, from);
+  int free = free_space(resultpath);
+  if (free >= 0 &&
+      free - sizeof(data) < query("minfree") * 1024 * 1024 * 1024)
+    return Roxen.http_low_answer(503, "Too little free space.") +
+      ([ "extra_heads": ([ "Retry-After": "3600" ]) ]);
 
-  if (left && (left != 0x7fffffff)) {
-    // Truncated!
-    id->send_result(http_low_answer(400,
-                                    "Bad Request - "
-                                    "Expected more data."));
-    rm(fn);
+  Stdio.File to = Stdio.File();
+  string name;
+  for (int tries = 0; !name && tries < 10; tries++) {
+    name = sprintf("%d_%d_%s.tar.gz", time(), getpid(),
+		   String.string2hex(random_string(4)));
+    if (!to->open(resultpath + "/tmp" + name, "wcx", 0644))
+      name = 0;
   }
-  else {
-    id->send_result(http_low_answer(200, "Transfer Complete."));
-    mv(fn, replace(fn, "tmp", "res"));
+  if (!name)
+    return Roxen.http_low_answer(503, "Unable to store the result.");
+
+  string tmp = resultpath + "/tmp" + name;
+  if (to->write(data) != sizeof(data) || !to->sync() || !to->close() ||
+      !mv(tmp, resultpath + "/res" + name)) {
+    report_error("Xenofarm: Unable to store %O: %s\n",
+		 tmp, strerror(errno()));
+    rm(tmp);
+    return Roxen.http_low_answer(503, "Unable to store the result.");
   }
+
+  uploaded[id->remoteaddr]++;
+  return Roxen.http_low_answer(200, "Transfer Complete.");
 }
 
 
 // API methods
 
 Stat stat_file(string f, RequestID id) {
-  if(f=="latest" || f=="result") {
+  if(f=="result")
+    return 0;
+  if(f=="latest") {
     mapping|Stdio.File res = find_file(f,id);
     if(!res) return 0;
     if(objectp(res)) return res->stat();
@@ -222,7 +225,7 @@ array(string) find_dir(string path, RequestID id) {
       ({ "latest",
 	 //	 "latest-green",
 	 //	 "most-successful",
-	 "result" });
+      });
   if( file_stat( (path/"/")[0] + ".tar.gz" ) )
     return ({ "snapshot.tar.gz" });
   return 0;
@@ -260,31 +263,8 @@ mapping|Stdio.File find_file(string path, RequestID id) {
     return http_redirect( out_converter(mountpoint+msuccess), id );
   }
 
-  if(path=="result") {
-    file_counter = (file_counter+1)%10; // No more than 10 results at the same second...
-    string fn = resultpath + "/tmp" + time() + "_" + file_counter + ".tar.gz";
-    Stdio.File to = Stdio.File( fn, "wct", 0775 );
-
-    if(!to)
-      return http_low_answer(403, "Open new file failed.");
-    to->set_id(fn);
-
-    chmod(fn, 0666);
-
-    putting[id->my_fd] = id->misc->len;
-    uploaded[id->remoteaddr]++;
-
-    if(id->data && sizeof(id->data))
-      got_put_data( ({ to, id->my_fd, id }), id->data );
-
-    if(!id) return 0;
-    if(id->clientprot == "HTTP/1.1")
-      id->my_fd->write("HTTP/1.1 100 Continue\r\n");
-
-    id->my_fd->set_id( ({ to, id->my_fd, id }) );
-    id->my_fd->set_nonblocking(got_put_data, 0, done_with_put);
-    return http_pipe_in_progress();
-  }
+  if(path=="result")
+    return receive_result(id);
 
   Stdio.File f = Stdio.File( distpath+in_converter(path) );
 

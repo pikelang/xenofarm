@@ -501,12 +501,23 @@ When the client has built its result file, it is uploaded through HTTP
 PUT to a URL specified in the client configuration file. The "Xenofarm
 I/O module" is able to be in the receiving end and store the results
 in the "Result search path" directory. The module accepts all files
-that are uploaded to "result" in its mountpoint. Given the default
-mountpoint /xenofarm, the default result URL path is /xenofarm/result.
-The uploaded files are named "res" followed by the posix time, an
-underscore, a counter incremented for every upload since the module
-started, and finally ".tar.gz". The file name might look like
-res1021228036_31.tar.gz.
+that are uploaded with PUT to "result" in its mountpoint. Given the
+default mountpoint /xenofarm, the default result URL path is
+/xenofarm/result. The uploaded files are named "res" followed by the
+posix time, the server's process id and a random part, separated by
+underscores, and finally ".tar.gz". The file name might look like
+res1021228036_4711_9f86d081.tar.gz. Several instances of the module
+may share the directory. An upload is written as tmp<...> and renamed
+to res<...> when it is complete, before the client gets its answer.
+
+Roxen reads the whole body of a request into memory before the module
+gets it, so set the port's "Request data size limit" (in the global
+settings of the port the site uses) to a little more than the largest
+result a client sends; without a limit, a few large uploads can use up
+the server's memory. While the file system with the "Result search
+path" has less free space than the module's "Minimum free space"
+(default 20 GiB), uploads get 503 Service Unavailable, and the
+clients send them again later.
 
 Again it is possible to use any webserver and set up a path that
 accepts HTTP PUT. Possible solutions to minimize the risk of clashes
