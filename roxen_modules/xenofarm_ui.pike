@@ -586,12 +586,31 @@ protected Project low_get_project(string db,
 	return p;
       }
     }
-    projs += ({ Project(db, project, remote, branch) });
-  } else {
-    projs = ({ Project(db, project, remote, branch) });
   }
-  projects[db] = projs;
-  return projs[-1];
+  Project p = Project(db, project, remote, branch);
+  // A Project is kept for good, and the branch can come from the
+  // request (result.xml?pike=...): keep one only for a branch with
+  // builds, so that made-up branches don't pile up.
+  if (!has_builds(db, project, remote, branch))
+    return p;
+  projects[db] = (projs || ({})) + ({ p });
+  return p;
+}
+
+//! Whether the database @[db] has builds for the branch.
+protected int(0..1) has_builds(string db,
+			       string project, string remote, string branch)
+{
+  Sql.Sql xfdb;
+  array(mapping) res;
+  if (catch(xfdb = DBManager.get(db, my_configuration(), 1)) || !xfdb)
+    return 0;
+  if (catch(res = xfdb->query("SELECT id FROM build"
+			      " WHERE project = %s AND remote = %s"
+			      " AND branch = %s LIMIT 1",
+			      project, remote, branch)))
+    return 0;
+  return sizeof(res) > 0;
 }
 
 protected Project get_project(RequestID id, mapping(string:string)|void args)
