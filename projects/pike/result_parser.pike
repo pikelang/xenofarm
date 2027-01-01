@@ -74,20 +74,14 @@ void parse_build_id(string fn, mapping res) {
   if( sscanf(file, "%*stime:%d", build_time)!=2 )
     return;
 
-  Sql.Sql db = get_db();
-
-  array err = catch {
-    res->build = (int)db->query("SELECT id FROM build WHERE time=%d",
-				build_time)[0]->id;
-  };
-
-  if(err) {
+  // A failing query isn't caught here: with the database away, the
+  // package is fine and is to be tried again, not set aside as nobuild.
+  array(mapping) rows = get_db()->query("SELECT id FROM build WHERE time=%d",
+					build_time);
+  if(sizeof(rows))
+    res->build = (int)rows[0]->id;
+  else
     debug("Build %d not found.\n", build_time);
-    if(verbose)
-      write(describe_backtrace(err));
-    else
-      werror(describe_backtrace(err));
-  }
 }
 
 // Check in fixed-size chunks. Some diagnostics occupy a single large line.

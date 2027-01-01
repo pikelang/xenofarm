@@ -37,7 +37,8 @@ int(0..1) dry_run;
 int keep_failed = 32;
 
 // The prefixes recover() sets packages aside with.
-constant failed_prefixes = ({ "nobuild", "nosys", "dup", "unpack", "bad" });
+constant failed_prefixes = ({ "nobuild", "nosys", "dup", "unpack", "bad",
+				"crash" });
 int(0..1) keep_going = 1;
 
 // Result packages that we have already tried to process, but could
@@ -683,12 +684,19 @@ void clean_working_dir()
   }
 }
 
+// The package being processed, as ({ its name while it's processed,
+// the name it had before }), or 0.
+array(string)|zero current_package;
+
 // Something outside the package failed (a disk, the database): the
-// package isn't to blame, so stop, and let whatever restarts the
-// parser try again.
+// package isn't to blame, so it gets its name back, not counting this
+// attempt, and the parser stops for whatever restarts it to try again.
 void environment_failed(string msg, mixed ... args)
 {
   write(msg, @args);
+  if(current_package && !mv(@current_package))
+    write("Unable to rename %O back to %O: %s\n",
+	  @current_package, strerror(errno()));
   exit(1);
 }
 
@@ -949,7 +957,9 @@ bool process_package(string fn) {
 void recover(string fn, string prefix, string logmsg)
 {
   clean_working_dir();
-  string kept = dirname(fn) + "/" + replace(basename(fn), "res", prefix);
+  string name = basename(fn);
+  string kept = dirname(fn) + "/" + prefix +
+    (package_tries(name) >= 0 ? package_name_rest(name) : name);
   if( !mv(fn, kept) ) {
     werror("mv(%s, %s) failed: %s\n", fn, kept, strerror(errno()));
     kept = fn;
@@ -957,6 +967,90 @@ void recover(string fn, string prefix, string logmsg)
   debug("%s Keeping %O.\n", logmsg, kept);
 }
 
+
+// A package is named res<rest> when it arrives. While the parser
+// processes it, it's named try<n>-<rest> for its n:th attempt, so that a
+// parser that stops in the middle of it (a crash, killed when it ran out
+// of memory) knows at its next start. A package it has stopped in the
+// middle of max_tries times is set aside as crash<rest>: it would stop
+// the parser every time.
+constant max_tries = 3;
+
+// How many attempts at the package named name have been made, or -1 if
+// the name isn't a waiting package's.
+int package_tries(string name)
+{
+  if(has_prefix(name, "res"))
+    return 0;
+  int n;
+  if(sscanf(name, "try%d-%*s", n) == 2 && n > 0)
+    return n;
+  return -1;
+}
+
+// What follows the res or try<n>- in a waiting package's name.
+string package_name_rest(string name)
+{
+  if(has_prefix(name, "res"))
+    return name[3..];
+  return (name / "-")[1..] * "-";
+}
+
+// The packages waiting in the result dir, oldest first, those the
+// parser has started on included.
+array(string) waiting_packages()
+{
+  array(string) names = filter(get_dir(result_dir) || ({}),
+			       lambda(string f) {
+				 return package_tries(f) >= 0;
+			       });
+  sort(map(names, package_name_rest), names);
+  return names;
+}
+
+// Whether the database can be reached.
+int(0..1) database_available()
+{
+  mixed err = catch {
+      Sql.Sql db = get_db();
+      if(db)
+	return 1;
+    };
+  return 0;
+}
+
+// Processes the waiting package name, counting the attempt.
+void take_package(string name)
+{
+  string fn = result_dir + name;
+  int tries = package_tries(name);
+  if(tries >= max_tries) {
+    recover(fn, "crash",
+	    sprintf("The parser stopped %d times while processing it.",
+		    tries));
+    return;
+  }
+
+  string trying = result_dir + "try" + (tries + 1) + "-" +
+    package_name_rest(name);
+  if(!mv(fn, trying))
+    environment_failed("Unable to rename %O to %O: %s\n",
+		       fn, trying, strerror(errno()));
+  debug("Processing %O (attempt %d).\n", trying, tries + 1);
+
+  current_package = ({ trying, fn });
+  mixed err = catch { process_package(trying); };
+  if(err) {
+    write("Processing %O failed:\n%s", trying, describe_backtrace(err));
+    if(!database_available())
+      environment_failed("The database can't be reached.\n");
+    // The package's fault, most likely. It keeps its try name and is
+    // tried again in the next pass, until max_tries.
+    processed_results[trying] = 1;
+    clean_working_dir();
+  }
+  current_package = 0;
+}
 
 // Remove the packages recover() set aside more than keep_failed hours
 // ago, by when they were renamed (their ctime).
@@ -1177,11 +1271,10 @@ int main(int num, array(string) args) {
   while(keep_going) {
     int(0..1) got_any;
     remove_old_failed();
-    foreach(sort(filter(get_dir(result_dir), has_prefix, "res")), string fn) {
-      fn = result_dir + fn;
-      if(processed_results[fn]) continue;
-      debug("Found new result %O\n", fn);
-      process_package(fn);
+    foreach(waiting_packages(), string name) {
+      if(processed_results[result_dir + name])
+	continue;
+      take_package(name);
       got_any = 1;
       if (once_only || !keep_going)
 	break;
@@ -1210,8 +1303,8 @@ result_parser.pike <arguments> [<result files>]
 --keep-failed
              How many hours to keep a result file that could not be
              processed (renamed from res* to nobuild*, nosys*, dup*,
-             unpack* or bad*) before removing it. Default 32; 0 keeps
-             them.
+             unpack*, bad* or crash*) before removing it. Default 32;
+             0 keeps them.
 --max-unpacked
              How many MiB the files of a result package may take
              together. A larger package is set aside as bad*. Default
